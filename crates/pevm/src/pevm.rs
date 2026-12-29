@@ -316,7 +316,8 @@ impl Pevm {
                 };
 
                 for (tx_idx, memory_entry) in write_history.iter() {
-                    let tx = chain.tx_env(unsafe { txs.get_unchecked(*tx_idx) });
+                    let full_tx = unsafe { txs.get_unchecked(*tx_idx) };
+                    let tx = chain.tx_env(full_tx);
                     match memory_entry {
                         MemoryEntry::Data(_, MemoryValue::Basic(info)) => {
                             // We fall back to sequential execution when reading a self-destructed account,
@@ -356,7 +357,7 @@ impl Pevm {
                         _ => unreachable!(),
                     }
                     // Assert that evaluated nonce is correct when address is caller.
-                    if tx.caller == address {
+                    if tx.caller == address && chain.has_nonce(full_tx) {
                         let executed_nonce = if nonce == 0 {
                             return Err(PevmError::UnreachableError);
                         } else {

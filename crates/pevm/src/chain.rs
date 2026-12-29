@@ -10,7 +10,7 @@ use revm::context::result::HaltReason;
 use revm::context::{ContextSetters, JournalTr, TxEnv};
 use revm::context_interface::LocalContextTr;
 use revm::handler::instructions::InstructionProvider;
-use revm::handler::{EvmTr, FrameResult, FrameTr, PrecompileProvider};
+use revm::handler::{EvmTr, FrameResult, FrameTr, Handler, PrecompileProvider};
 use revm::interpreter::InterpreterResult;
 use revm::interpreter::interpreter::EthInterpreter;
 use revm::interpreter::interpreter_action::FrameInit;
@@ -20,7 +20,7 @@ use revm::{
     Database, ExecuteEvm,
     context::{
         BlockEnv, ContextTr,
-        result::{EVMError, ExecutionResult},
+        result::{EVMError, ExecutionResult, InvalidTransaction},
     },
 };
 use smallvec::SmallVec;
@@ -133,10 +133,18 @@ pub trait PevmChain: Debug {
     fn tx_env<'a>(&self, tx: &'a Self::EvmTx) -> &'a TxEnv;
 
     /// Whether this transaction has a nonce. Return false for types that have no nonce
-    /// (e.g. OP deposits) so pevm's sender-nonce ordering check is skipped. Implementations
-    /// may also adjust EVM cfg as a side effect (e.g. setting `disable_nonce_check`).
-    fn has_nonce<DB: Database>(&self, _: &mut Self::Evm<DB>, _: &Self::EvmTx) -> bool {
+    /// (e.g. OP deposits) so pevm's sender-nonce checks and lazy updates are skipped.
+    fn has_nonce(&self, _: &Self::EvmTx) -> bool {
         true
+    }
+
+    /// Execute the transaction currently loaded in `evm` without rewarding the
+    /// beneficiary (PEVM applies rewards lazily via [`Self::get_rewards`]).
+    fn execute_without_beneficiary<DB: Database>(
+        &self,
+        evm: &mut Self::Evm<DB>,
+    ) -> Result<ExecutionResult<Self::EvmHaltReason>, EVMError<DB::Error, InvalidTransaction>> {
+        NoBeneficiaryHandler::<Self, DB>::default().run(evm)
     }
 
     /// Build [`MvMemory`]
@@ -176,3 +184,29 @@ pub use ethereum::PevmEthereum;
 
 mod rise;
 pub use rise::{PevmRise, RiseTransactionParsingError};
+
+struct NoBeneficiaryHandler<C: ?Sized, DB> {
+    _phantom: core::marker::PhantomData<(*const C, DB)>,
+}
+
+impl<C: ?Sized, DB> Default for NoBeneficiaryHandler<C, DB> {
+    fn default() -> Self {
+        Self {
+            _phantom: core::marker::PhantomData,
+        }
+    }
+}
+
+impl<C: PevmChain + ?Sized, DB: Database> Handler for NoBeneficiaryHandler<C, DB> {
+    type Evm = C::Evm<DB>;
+    type Error = EVMError<DB::Error, InvalidTransaction>;
+    type HaltReason = C::EvmHaltReason;
+
+    fn reward_beneficiary(
+        &self,
+        _: &mut Self::Evm,
+        _: &mut FrameResult,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
