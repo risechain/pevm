@@ -11,13 +11,18 @@ use op_revm::{
     L1BlockInfo, OpBuilder, OpContext, OpEvm, OpHaltReason, OpSpecId, OpTransaction,
     OpTransactionError,
     constants::{BASE_FEE_RECIPIENT, L1_FEE_RECIPIENT, OPERATOR_FEE_RECIPIENT},
+    handler::OpHandler,
     transaction::{OpTxTr, deposit::DepositTransactionParts},
 };
 use revm::{
     Context, Database, MainContext,
-    context::{BlockEnv, CfgEnv, TxEnv},
+    context::{
+        BlockEnv, CfgEnv, ContextTr, TxEnv,
+        result::{EVMError, ExecutionResult, InvalidTransaction, ResultGas},
+    },
     context_interface::either::Either,
-    handler::EvmTr,
+    handler::{EthFrame, EvmTr, FrameResult, Handler},
+    interpreter::{InitialAndFloorGas, interpreter::EthInterpreter},
 };
 use smallvec::SmallVec;
 
@@ -274,11 +279,29 @@ impl PevmChain for PevmRise {
         &tx.base
     }
 
-    fn has_nonce<DB: Database>(&self, evm: &mut Self::Evm<DB>, tx: &Self::EvmTx) -> bool {
-        let is_deposit = tx.is_deposit();
-        evm.ctx()
-            .modify_cfg(|cfg| cfg.disable_nonce_check = is_deposit);
-        !is_deposit
+    fn has_nonce(&self, tx: &Self::EvmTx) -> bool {
+        !tx.is_deposit()
+    }
+
+    fn execute_without_beneficiary<DB: Database>(
+        &self,
+        evm: &mut Self::Evm<DB>,
+    ) -> Result<ExecutionResult<Self::EvmHaltReason>, EVMError<DB::Error, InvalidTransaction>> {
+        // Reset cached L1BlockInfo so parallel workers always read the latest
+        // L1Block contract storage through VmDb (and record it in read_set).
+        *evm.ctx().chain_mut() = L1BlockInfo::default();
+        OpNoBeneficiaryHandler::default()
+            .run(evm)
+            .map_err(|err| match err {
+                EVMError::Transaction(OpTransactionError::Base(tx_err)) => {
+                    EVMError::Transaction(tx_err)
+                }
+                EVMError::Transaction(op_err) => EVMError::Custom(op_err.to_string()),
+                EVMError::Header(header) => EVMError::Header(header),
+                EVMError::Database(db) => EVMError::Database(db),
+                EVMError::Custom(msg) => EVMError::Custom(msg),
+                EVMError::CustomAny(err) => EVMError::CustomAny(err),
+            })
     }
 
     fn is_eip_1559_enabled(&self, _: OpSpecId) -> bool {
@@ -287,5 +310,83 @@ impl PevmChain for PevmRise {
 
     fn is_eip_161_enabled(&self, _: OpSpecId) -> bool {
         true
+    }
+}
+
+type RiseOpHandler<DB> = OpHandler<
+    OpEvm<OpContext<DB>, ()>,
+    EVMError<<DB as Database>::Error, OpTransactionError>,
+    EthFrame<EthInterpreter>,
+>;
+
+struct OpNoBeneficiaryHandler<DB: Database>(RiseOpHandler<DB>);
+
+impl<DB: Database> Default for OpNoBeneficiaryHandler<DB> {
+    fn default() -> Self {
+        Self(OpHandler::new())
+    }
+}
+
+impl<DB: Database> Handler for OpNoBeneficiaryHandler<DB> {
+    type Evm = OpEvm<OpContext<DB>, ()>;
+    type Error = EVMError<DB::Error, OpTransactionError>;
+    type HaltReason = OpHaltReason;
+
+    fn validate_env(&self, evm: &mut Self::Evm) -> Result<(), Self::Error> {
+        self.0.validate_env(evm)
+    }
+
+    fn validate_against_state_and_deduct_caller(
+        &self,
+        evm: &mut Self::Evm,
+        init_and_floor_gas: &mut InitialAndFloorGas,
+    ) -> Result<(), Self::Error> {
+        self.0
+            .validate_against_state_and_deduct_caller(evm, init_and_floor_gas)
+    }
+
+    fn last_frame_result(
+        &mut self,
+        evm: &mut Self::Evm,
+        frame_result: &mut FrameResult,
+    ) -> Result<(), Self::Error> {
+        self.0.last_frame_result(evm, frame_result)
+    }
+
+    fn reimburse_caller(
+        &self,
+        evm: &mut Self::Evm,
+        frame_result: &mut FrameResult,
+    ) -> Result<(), Self::Error> {
+        self.0.reimburse_caller(evm, frame_result)
+    }
+
+    fn refund(&self, evm: &mut Self::Evm, frame_result: &mut FrameResult, eip7702_refund: i64) {
+        self.0.refund(evm, frame_result, eip7702_refund)
+    }
+
+    fn reward_beneficiary(
+        &self,
+        _: &mut Self::Evm,
+        _: &mut FrameResult,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn execution_result(
+        &mut self,
+        evm: &mut Self::Evm,
+        frame_result: FrameResult,
+        result_gas: ResultGas,
+    ) -> Result<ExecutionResult<Self::HaltReason>, Self::Error> {
+        self.0.execution_result(evm, frame_result, result_gas)
+    }
+
+    fn catch_error(
+        &self,
+        evm: &mut Self::Evm,
+        error: Self::Error,
+    ) -> Result<ExecutionResult<Self::HaltReason>, Self::Error> {
+        self.0.catch_error(evm, error)
     }
 }

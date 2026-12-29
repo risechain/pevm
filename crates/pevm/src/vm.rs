@@ -7,7 +7,7 @@ use revm::{
         BlockEnv, ContextSetters, ContextTr, DBErrorMarker, JournalTr, TxEnv,
         result::{EVMError, ExecutionResult, InvalidTransaction},
     },
-    handler::{EvmTr, FrameResult, Handler},
+    handler::EvmTr,
     primitives::KECCAK_EMPTY,
     state::{AccountInfo, Bytecode, EvmState},
 };
@@ -166,7 +166,11 @@ impl<'a, S: Storage> VmDb<'a, S> {
             // evaluating it concurrently.
             // TODO: Only lazy update in block syncing mode, not for block
             // building.
-            self.is_lazy = self.to_code_hash.is_none()
+            // Do not lazily update nonce-less transactions (e.g. OP deposits):
+            // mocking sender balance as U256::MAX saturates deposit minting and
+            // loses the minted balance during final lazy evaluation.
+            self.is_lazy = has_nonce
+                && self.to_code_hash.is_none()
                 && (self.mv_memory.data.contains_key(&from_hash)
                     || self.mv_memory.data.contains_key(&to_hash.unwrap()));
         }
@@ -551,7 +555,7 @@ impl<'a, S: Storage, C: PevmChain> Vm<'a, S, C> {
             .to()
             .map(|to| hash_deterministic(MemoryLocation::Basic(*to)));
 
-        let has_nonce = self.chain.has_nonce(&mut self.evm, full_tx);
+        let has_nonce = self.chain.has_nonce(full_tx);
 
         // Prepare state for execution
         {
@@ -568,7 +572,7 @@ impl<'a, S: Storage, C: PevmChain> Vm<'a, S, C> {
             ctx.journal_mut().clear();
         }
 
-        match NoBeneficiaryHandler::<C, _>::default().run(&mut self.evm) {
+        match self.chain.execute_without_beneficiary(&mut self.evm) {
             Ok(exec_result) => {
                 // There are at least six locations most of the time: the sender,
                 // the recipient, and up to four fee recipients (beneficiary, base fee,
@@ -759,31 +763,5 @@ impl<'a, S: Storage, C: PevmChain> Vm<'a, S, C> {
                 }
             }
         }
-    }
-}
-
-struct NoBeneficiaryHandler<C, DB> {
-    _phantom: core::marker::PhantomData<(C, DB)>,
-}
-
-impl<C, DB> Default for NoBeneficiaryHandler<C, DB> {
-    fn default() -> Self {
-        Self {
-            _phantom: core::marker::PhantomData,
-        }
-    }
-}
-
-impl<C: PevmChain, DB: Database> Handler for NoBeneficiaryHandler<C, DB> {
-    type Evm = C::Evm<DB>;
-    type Error = EVMError<DB::Error, InvalidTransaction>;
-    type HaltReason = C::EvmHaltReason;
-
-    fn reward_beneficiary(
-        &self,
-        _: &mut Self::Evm,
-        _: &mut FrameResult,
-    ) -> Result<(), Self::Error> {
-        Ok(())
     }
 }
